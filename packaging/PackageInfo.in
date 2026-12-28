@@ -1,0 +1,26 @@
+name			renku_mdns
+version			@VERSION@-1
+architecture	x86_64
+summary			"Shared pure-Rust RFC 6762/6763 mDNS/DNS-SD daemon for RenkuOS"
+description		"RenkuMdns provides a single-owner pure-Rust mDNS/DNS-SD daemon (renku-mdnsd) and reusable library crate for RenkuOS. It eliminates UDP port 5353 contention across AirPrint, AirPlay, RAOP, and Google Cast services while supporting full PTR/SRV/TXT/A/AAAA correlation, AirPrint subtypes, and Unix-socket IPC."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_mdns = @VERSION@
+	cmd:renku_mdnsd = @VERSION@
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuMdns"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuMdns"
+}

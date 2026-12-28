@@ -1,0 +1,462 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+#![forbid(unsafe_code)]
+
+use crate::cache::ServiceCache;
+use crate::ipc::{IpcRequest, IpcResponse, read_frame, write_frame};
+use crate::wire::{
+    DnsQuestion, MAX_MDNS_PACKET_BYTES, MAX_QUESTIONS_PER_PACKET, MDNS_ADDR, MDNS_PORT, QTYPE_A,
+    QTYPE_PTR, ServiceRegistration, encode_query, encode_service_announcement, is_lan_ipv4,
+    parse_packet,
+};
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::time::{Duration, Instant};
+
+const MAX_CONCURRENT_CLIENTS: usize = 32;
+const MAX_BROWSE_TIMEOUT_MS: u32 = 5_000;
+const MAX_REGISTERED_SERVICES: usize = 64;
+
+pub trait MdnsTransport: Send + 'static {
+    fn send_multicast(&mut self, packet: &[u8]) -> Result<(), String>;
+    fn recv_packet(&mut self, buf: &mut [u8], timeout: Duration) -> Option<(usize, Ipv4Addr)>;
+}
+
+pub struct UdpMdnsTransport {
+    sock: UdpSocket,
+    target: SocketAddrV4,
+}
+
+impl UdpMdnsTransport {
+    pub fn bind(lan_ip: Option<Ipv4Addr>) -> Result<Self, String> {
+        let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT))
+            .or_else(|_| UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+            .map_err(|e| format!("failed to bind mDNS UDP socket: {e}"))?;
+        let iface = lan_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let _ = sock.join_multicast_v4(&MDNS_ADDR, &iface);
+        let _ = sock.set_multicast_ttl_v4(255);
+        let _ = sock.set_multicast_loop_v4(true);
+        Ok(Self {
+            sock,
+            target: SocketAddrV4::new(MDNS_ADDR, MDNS_PORT),
+        })
+    }
+}
+
+impl MdnsTransport for UdpMdnsTransport {
+    fn send_multicast(&mut self, packet: &[u8]) -> Result<(), String> {
+        self.sock
+            .send_to(packet, self.target)
+            .map(|_| ())
+            .map_err(|e| format!("mDNS send_to failed: {e}"))
+    }
+
+    fn recv_packet(&mut self, buf: &mut [u8], timeout: Duration) -> Option<(usize, Ipv4Addr)> {
+        let _ = self.sock.set_read_timeout(Some(timeout));
+        match self.sock.recv_from(buf) {
+            Ok((n, SocketAddr::V4(v4))) => Some((n, *v4.ip())),
+            _ => None,
+        }
+    }
+}
+
+pub struct DaemonHandle {
+    pub socket_path: PathBuf,
+    pub stop_flag: Arc<AtomicBool>,
+    pub join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DaemonHandle {
+    pub fn stop(mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.socket_path);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+enum PendingWait {
+    Browse {
+        service_type: String,
+        deadline: Instant,
+        followup_sent: bool,
+        reply: SyncSender<IpcResponse>,
+    },
+    ResolveHost {
+        hostname: String,
+        deadline: Instant,
+        reply: SyncSender<IpcResponse>,
+    },
+}
+
+struct CommandMsg {
+    req: IpcRequest,
+    reply: SyncSender<IpcResponse>,
+}
+
+fn valid_dns_domain(name: &str) -> bool {
+    let trimmed = name.trim_end_matches('.');
+    !trimmed.is_empty()
+        && trimmed.len() <= 253
+        && trimmed.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes().all(|b| b.is_ascii_graphic() && b != b'/')
+        })
+}
+
+pub fn validate_request(req: &IpcRequest) -> Result<(), IpcResponse> {
+    match req {
+        IpcRequest::Ping => Ok(()),
+        IpcRequest::Browse { service_type, .. } => {
+            if !valid_dns_domain(service_type) {
+                return Err(IpcResponse::Error {
+                    message: "invalid service_type".into(),
+                });
+            }
+            Ok(())
+        }
+        IpcRequest::ResolveHost { hostname, .. } => {
+            if !valid_dns_domain(hostname) {
+                return Err(IpcResponse::Error {
+                    message: "invalid hostname".into(),
+                });
+            }
+            Ok(())
+        }
+        IpcRequest::Register { service } => {
+            if !valid_dns_domain(&service.service_type)
+                || !valid_dns_domain(&service.hostname)
+                || service.port == 0
+                || !is_lan_ipv4(service.ip)
+            {
+                return Err(IpcResponse::Error {
+                    message: "invalid service registration".into(),
+                });
+            }
+            Ok(())
+        }
+        IpcRequest::Unregister { instance_name } => {
+            if instance_name.trim().is_empty() || instance_name.len() > 255 {
+                return Err(IpcResponse::Error {
+                    message: "invalid instance_name".into(),
+                });
+            }
+            Ok(())
+        }
+        IpcRequest::ListServices { service_type } => {
+            if let Some(svc) = service_type
+                && !valid_dns_domain(svc)
+            {
+                return Err(IpcResponse::Error {
+                    message: "invalid service_type filter".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn spawn_daemon<T: MdnsTransport>(
+    socket_path: PathBuf,
+    transport: T,
+) -> Result<DaemonHandle, String> {
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create socket dir: {e}"))?;
+    }
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(&socket_path);
+    }
+    let listener = UnixListener::bind(&socket_path)
+        .map_err(|e| format!("failed to bind Unix socket {:?}: {e}", socket_path))?;
+    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    let _ = listener.set_nonblocking(true);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_listener = Arc::clone(&stop_flag);
+    let stop_core = Arc::clone(&stop_flag);
+
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<CommandMsg>(64);
+    let active_clients = Arc::new(AtomicUsize::new(0));
+
+    let listener_thread = std::thread::Builder::new()
+        .name("mdnsd-ipc".into())
+        .spawn(move || {
+            while !stop_listener.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if active_clients.load(Ordering::SeqCst) >= MAX_CONCURRENT_CLIENTS {
+                            drop(stream);
+                            continue;
+                        }
+                        let tx = cmd_tx.clone();
+                        let counter = Arc::clone(&active_clients);
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let _ = std::thread::Builder::new()
+                            .name("mdnsd-client".into())
+                            .spawn(move || {
+                                handle_client(stream, tx);
+                                counter.fetch_sub(1, Ordering::SeqCst);
+                            });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn IPC listener thread: {e}"))?;
+
+    let core_thread = std::thread::Builder::new()
+        .name("mdnsd-core".into())
+        .spawn(move || {
+            run_core_loop(transport, cmd_rx, stop_core);
+            let _ = listener_thread.join();
+        })
+        .map_err(|e| format!("failed to spawn core thread: {e}"))?;
+
+    Ok(DaemonHandle {
+        socket_path,
+        stop_flag,
+        join: Some(core_thread),
+    })
+}
+
+fn handle_client(mut stream: UnixStream, cmd_tx: SyncSender<CommandMsg>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
+    let req: IpcRequest = match read_frame(&mut stream) {
+        Ok(r) => r,
+        Err(message) => {
+            let _ = write_frame(&mut stream, &IpcResponse::Error { message });
+            return;
+        }
+    };
+    if let Err(err_resp) = validate_request(&req) {
+        let _ = write_frame(&mut stream, &err_resp);
+        return;
+    }
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if cmd_tx.send(CommandMsg { req, reply: reply_tx }).is_err() {
+        let _ = write_frame(
+            &mut stream,
+            &IpcResponse::Error {
+                message: "daemon shutting down".into(),
+            },
+        );
+        return;
+    }
+    let resp = reply_rx
+        .recv_timeout(Duration::from_secs(6))
+        .unwrap_or_else(|_| IpcResponse::Error {
+            message: "daemon request timed out".into(),
+        });
+    let _ = write_frame(&mut stream, &resp);
+}
+
+fn run_core_loop<T: MdnsTransport>(
+    mut transport: T,
+    cmd_rx: mpsc::Receiver<CommandMsg>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut cache = ServiceCache::new();
+    let mut registered: BTreeMap<String, ServiceRegistration> = BTreeMap::new();
+    let mut pending: Vec<PendingWait> = Vec::new();
+    let mut buf = [0u8; MAX_MDNS_PACKET_BYTES];
+    let mut last_prune = Instant::now();
+
+    while !stop.load(Ordering::SeqCst) {
+        // 1. Drain IPC commands
+        while let Ok(msg) = cmd_rx.try_recv() {
+            let now = Instant::now();
+            match msg.req {
+                IpcRequest::Ping => {
+                    let _ = msg.reply.send(IpcResponse::Pong);
+                }
+                IpcRequest::ListServices { service_type } => {
+                    let services = match service_type {
+                        Some(st) => cache.resolved_services(&st, now),
+                        None => cache.all_resolved_services(now),
+                    };
+                    let _ = msg.reply.send(IpcResponse::Services { services });
+                }
+                IpcRequest::Register { service } => {
+                    let key = service.full_instance_name().to_ascii_lowercase();
+                    if !registered.contains_key(&key) && registered.len() >= MAX_REGISTERED_SERVICES
+                    {
+                        let _ = msg.reply.send(IpcResponse::Error {
+                            message: "maximum registered services reached".into(),
+                        });
+                        continue;
+                    }
+                    if let Ok(pkt) = encode_service_announcement(&service, None) {
+                        let _ = transport.send_multicast(&pkt);
+                    }
+                    registered.insert(key, service);
+                    let _ = msg.reply.send(IpcResponse::Ok);
+                }
+                IpcRequest::Unregister { instance_name } => {
+                    let key = instance_name.trim_end_matches('.').to_ascii_lowercase();
+                    if let Some(reg) = registered.remove(&key)
+                        && let Ok(goodbye) = encode_service_announcement(&reg, Some(0))
+                    {
+                        let _ = transport.send_multicast(&goodbye);
+                    }
+                    let _ = msg.reply.send(IpcResponse::Ok);
+                }
+                IpcRequest::Browse {
+                    service_type,
+                    timeout_ms,
+                } => {
+                    let clamped = timeout_ms.clamp(20, MAX_BROWSE_TIMEOUT_MS);
+                    if let Ok(q) = encode_query(&[DnsQuestion {
+                        name: service_type.clone(),
+                        qtype: QTYPE_PTR,
+                        unicast_response: true,
+                    }]) {
+                        let _ = transport.send_multicast(&q);
+                    }
+                    pending.push(PendingWait::Browse {
+                        service_type,
+                        deadline: now + Duration::from_millis(u64::from(clamped)),
+                        followup_sent: false,
+                        reply: msg.reply,
+                    });
+                }
+                IpcRequest::ResolveHost {
+                    hostname,
+                    timeout_ms,
+                } => {
+                    if let Some(ip) = cache.resolve_host(&hostname, now) {
+                        let _ = msg.reply.send(IpcResponse::Host {
+                            hostname,
+                            ip: Some(ip),
+                        });
+                    } else {
+                        let clamped = timeout_ms.clamp(20, MAX_BROWSE_TIMEOUT_MS);
+                        if let Ok(q) = encode_query(&[DnsQuestion {
+                            name: hostname.clone(),
+                            qtype: QTYPE_A,
+                            unicast_response: true,
+                        }]) {
+                            let _ = transport.send_multicast(&q);
+                        }
+                        pending.push(PendingWait::ResolveHost {
+                            hostname,
+                            deadline: now + Duration::from_millis(u64::from(clamped)),
+                            reply: msg.reply,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Receive incoming mDNS packet (short poll so IPC stays snappy)
+        if let Some((n, src_ip)) = transport.recv_packet(&mut buf, Duration::from_millis(10))
+            && is_lan_ipv4(src_ip)
+            && let Ok(pkt) = parse_packet(&buf[..n])
+        {
+            let now = Instant::now();
+            if pkt.is_response {
+                cache.ingest_packet(&pkt, src_ip, now);
+            } else {
+                // Answer any registered services matching incoming queries
+                for reg in registered.values() {
+                    if pkt.questions.iter().any(|q| reg.matches_question(&q.name))
+                        && let Ok(resp) = encode_service_announcement(reg, None)
+                    {
+                        let _ = transport.send_multicast(&resp);
+                    }
+                }
+            }
+        }
+
+        // 3. Advance pending browse/resolve requests & send follow-up queries
+        let now = Instant::now();
+        let mut still_pending = Vec::with_capacity(pending.len());
+        for mut wait in pending.drain(..) {
+            match &mut wait {
+                PendingWait::Browse {
+                    service_type,
+                    deadline,
+                    followup_sent,
+                    ..
+                } => {
+                    if !*followup_sent {
+                        let followups = cache.incomplete_queries(now);
+                        if !followups.is_empty() {
+                            for chunk in followups.chunks(MAX_QUESTIONS_PER_PACKET) {
+                                if let Ok(q) = encode_query(chunk) {
+                                    let _ = transport.send_multicast(&q);
+                                }
+                            }
+                            *followup_sent = true;
+                        }
+                    }
+                    if now >= *deadline {
+                        if let PendingWait::Browse {
+                            service_type,
+                            reply,
+                            ..
+                        } = wait
+                        {
+                            let services = cache.resolved_services(&service_type, now);
+                            let _ = reply.send(IpcResponse::Services { services });
+                        }
+                    } else {
+                        let _ = service_type;
+                        still_pending.push(wait);
+                    }
+                }
+                PendingWait::ResolveHost {
+                    hostname, deadline, ..
+                } => {
+                    if let Some(ip) = cache.resolve_host(hostname, now) {
+                        if let PendingWait::ResolveHost {
+                            hostname, reply, ..
+                        } = wait
+                        {
+                            let _ = reply.send(IpcResponse::Host {
+                                hostname,
+                                ip: Some(ip),
+                            });
+                        }
+                    } else if now >= *deadline {
+                        if let PendingWait::ResolveHost {
+                            hostname, reply, ..
+                        } = wait
+                        {
+                            let _ = reply.send(IpcResponse::Host { hostname, ip: None });
+                        }
+                    } else {
+                        still_pending.push(wait);
+                    }
+                }
+            }
+        }
+        pending = still_pending;
+
+        if now.duration_since(last_prune) >= Duration::from_secs(10) {
+            cache.prune_expired(now);
+            last_prune = now;
+        }
+    }
+
+    // Emit RFC 6762 goodbyes for all registered services on clean shutdown
+    for reg in registered.values() {
+        if let Ok(goodbye) = encode_service_announcement(reg, Some(0)) {
+            let _ = transport.send_multicast(&goodbye);
+        }
+    }
+}

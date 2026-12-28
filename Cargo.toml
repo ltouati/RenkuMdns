@@ -1,0 +1,18 @@
+[package]
+name = "renku-mdns"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust RFC 6762/6763 mDNS/DNS-SD library and shared daemon for RenkuOS"
+
+[lib]
+name = "renku_mdns"
+path = "src/lib.rs"
+
+[[bin]]
+name = "renku-mdnsd"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -1,0 +1,5 @@
+service renku_mdnsd {
+	launch /boot/system/bin/renku-mdnsd
+	requires net_server
+	on_demand false
+}
