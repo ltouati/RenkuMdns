@@ -1,5 +1,9 @@
-service renku_mdnsd {
+# SPDX-License-Identifier: MIT
+# RenkuOS launch_daemon job for shared mDNS/DNS-SD daemon (renku-mdnsd).
+
+job x-vnd.RenkuOS-Mdnsd {
 	launch /boot/system/bin/renku-mdnsd
-	requires net_server
-	on_demand false
+	on initial_volumes_mounted
+	no_safemode
+	legacy
 }

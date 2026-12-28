@@ -5,6 +5,7 @@
 
 use crate::cache::ServiceCache;
 use crate::ipc::{IpcRequest, IpcResponse, read_frame, write_frame};
+use crate::log::{log_info, log_warn};
 use crate::wire::{
     DnsQuestion, MAX_MDNS_PACKET_BYTES, MAX_QUESTIONS_PER_PACKET, MDNS_ADDR, MDNS_PORT, QTYPE_A,
     QTYPE_PTR, ServiceRegistration, encode_query, encode_service_announcement,
@@ -359,6 +360,15 @@ fn run_core_loop<T: MdnsTransport>(
                     if let Ok(pkt) = encode_service_announcement(&service, None) {
                         let _ = transport.send_multicast(&pkt);
                     }
+                    log_info(
+                        "mdnsd",
+                        &format!(
+                            "registered service {} ({}:{})",
+                            service.full_instance_name(),
+                            service.ip,
+                            service.port
+                        ),
+                    );
                     registered.insert(key, service);
                     let _ = msg.reply.send(IpcResponse::Ok);
                 }
@@ -487,6 +497,14 @@ fn run_core_loop<T: MdnsTransport>(
                         } = wait
                         {
                             let services = cache.resolved_services(&service_type, now);
+                            log_info(
+                                "mdnsd",
+                                &format!(
+                                    "browse {} finished: {} resolved service(s)",
+                                    service_type,
+                                    services.len()
+                                ),
+                            );
                             let _ = reply.send(IpcResponse::Services { services });
                         }
                     } else {
@@ -512,6 +530,7 @@ fn run_core_loop<T: MdnsTransport>(
                             hostname, reply, ..
                         } = wait
                         {
+                            log_warn("mdnsd", &format!("resolve_host timeout for {hostname}"));
                             let _ = reply.send(IpcResponse::Host { hostname, ip: None });
                         }
                     } else {

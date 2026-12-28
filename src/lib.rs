@@ -7,4 +7,5 @@ pub mod cache;
 pub mod client;
 pub mod daemon;
 pub mod ipc;
+pub mod log;
 pub mod wire;

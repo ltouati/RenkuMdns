@@ -5,6 +5,7 @@
 
 use renku_mdns::daemon::{UdpMdnsTransport, spawn_daemon};
 use renku_mdns::ipc::default_socket_path;
+use renku_mdns::log::{default_log_path, log_error, log_info};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -29,10 +30,19 @@ fn main() {
         }
     }
 
+    log_info(
+        "mdnsd",
+        &format!(
+            "starting renku-mdnsd (socket={}, log={})",
+            socket_path.display(),
+            default_log_path().display()
+        ),
+    );
+
     let transport = match UdpMdnsTransport::bind(None) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("renku-mdnsd: {e}");
+            log_error("mdnsd", &format!("UDP bind failed: {e}"));
             std::process::exit(1);
         }
     };
@@ -40,12 +50,15 @@ fn main() {
     let handle = match spawn_daemon(socket_path.clone(), transport) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("renku-mdnsd: {e}");
+            log_error("mdnsd", &format!("daemon startup failed: {e}"));
             std::process::exit(1);
         }
     };
 
-    eprintln!("renku-mdnsd listening on {}", socket_path.display());
+    log_info(
+        "mdnsd",
+        &format!("listening on {}", socket_path.display()),
+    );
     loop {
         std::thread::sleep(Duration::from_secs(60));
         if handle
