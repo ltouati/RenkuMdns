@@ -7,10 +7,10 @@ use crate::cache::ServiceCache;
 use crate::ipc::{IpcRequest, IpcResponse, read_frame, write_frame};
 use crate::wire::{
     DnsQuestion, MAX_MDNS_PACKET_BYTES, MAX_QUESTIONS_PER_PACKET, MDNS_ADDR, MDNS_PORT, QTYPE_A,
-    QTYPE_PTR, ServiceRegistration, encode_query, encode_service_announcement, is_lan_ipv4,
-    parse_packet,
+    QTYPE_PTR, ServiceRegistration, encode_query, encode_service_announcement,
+    encode_service_announcement_opts, is_lan_ipv4, parse_packet,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -23,6 +23,17 @@ use std::time::{Duration, Instant};
 const MAX_CONCURRENT_CLIENTS: usize = 32;
 const MAX_BROWSE_TIMEOUT_MS: u32 = 5_000;
 const MAX_REGISTERED_SERVICES: usize = 64;
+const MULTICAST_REPLY_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+struct ClientSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub trait MdnsTransport: Send + 'static {
     fn send_multicast(&mut self, packet: &[u8]) -> Result<(), String>;
@@ -32,6 +43,7 @@ pub trait MdnsTransport: Send + 'static {
 pub struct UdpMdnsTransport {
     sock: UdpSocket,
     target: SocketAddrV4,
+    current_timeout: Option<Duration>,
 }
 
 impl UdpMdnsTransport {
@@ -43,9 +55,12 @@ impl UdpMdnsTransport {
         let _ = sock.join_multicast_v4(&MDNS_ADDR, &iface);
         let _ = sock.set_multicast_ttl_v4(255);
         let _ = sock.set_multicast_loop_v4(true);
+        let initial_timeout = Duration::from_millis(10);
+        let _ = sock.set_read_timeout(Some(initial_timeout));
         Ok(Self {
             sock,
             target: SocketAddrV4::new(MDNS_ADDR, MDNS_PORT),
+            current_timeout: Some(initial_timeout),
         })
     }
 }
@@ -59,7 +74,10 @@ impl MdnsTransport for UdpMdnsTransport {
     }
 
     fn recv_packet(&mut self, buf: &mut [u8], timeout: Duration) -> Option<(usize, Ipv4Addr)> {
-        let _ = self.sock.set_read_timeout(Some(timeout));
+        if self.current_timeout != Some(timeout) {
+            let _ = self.sock.set_read_timeout(Some(timeout));
+            self.current_timeout = Some(timeout);
+        }
         match self.sock.recv_from(buf) {
             Ok((n, SocketAddr::V4(v4))) => Some((n, *v4.ip())),
             _ => None,
@@ -88,7 +106,7 @@ enum PendingWait {
     Browse {
         service_type: String,
         deadline: Instant,
-        followup_sent: bool,
+        sent_followups: BTreeSet<(String, u16)>,
         reply: SyncSender<IpcResponse>,
     },
     ResolveHost {
@@ -138,6 +156,7 @@ pub fn validate_request(req: &IpcRequest) -> Result<(), IpcResponse> {
                 || !valid_dns_domain(&service.hostname)
                 || service.port == 0
                 || !is_lan_ipv4(service.ip)
+                || encode_service_announcement(service, None).is_err()
             {
                 return Err(IpcResponse::Error {
                     message: "invalid service registration".into(),
@@ -170,12 +189,31 @@ pub fn spawn_daemon<T: MdnsTransport>(
     socket_path: PathBuf,
     transport: T,
 ) -> Result<DaemonHandle, String> {
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create socket dir: {e}"))?;
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to use symlink socket dir {:?}", parent));
+            }
+        } else {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create socket dir: {e}"))?;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(&socket_path);
+    if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to unlink symlink socket {:?}", socket_path));
+        }
+        if UnixStream::connect(&socket_path).is_ok() {
+            return Err(format!(
+                "another daemon is already listening on {:?}",
+                socket_path
+            ));
+        }
+        std::fs::remove_file(&socket_path)
+            .map_err(|e| format!("failed to remove stale socket {:?}: {e}", socket_path))?;
     }
     let listener = UnixListener::bind(&socket_path)
         .map_err(|e| format!("failed to bind Unix socket {:?}: {e}", socket_path))?;
@@ -195,18 +233,35 @@ pub fn spawn_daemon<T: MdnsTransport>(
             while !stop_listener.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if active_clients.load(Ordering::SeqCst) >= MAX_CONCURRENT_CLIENTS {
+                        let mut acquired = false;
+                        let mut cur = active_clients.load(Ordering::SeqCst);
+                        while cur < MAX_CONCURRENT_CLIENTS {
+                            match active_clients.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            ) {
+                                Ok(_) => {
+                                    acquired = true;
+                                    break;
+                                }
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                        if !acquired {
                             drop(stream);
                             continue;
                         }
+                        let guard = ClientSlotGuard {
+                            counter: Arc::clone(&active_clients),
+                        };
                         let tx = cmd_tx.clone();
-                        let counter = Arc::clone(&active_clients);
-                        counter.fetch_add(1, Ordering::SeqCst);
                         let _ = std::thread::Builder::new()
                             .name("mdnsd-client".into())
                             .spawn(move || {
+                                let _guard = guard;
                                 handle_client(stream, tx);
-                                counter.fetch_sub(1, Ordering::SeqCst);
                             });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -272,6 +327,7 @@ fn run_core_loop<T: MdnsTransport>(
 ) {
     let mut cache = ServiceCache::new();
     let mut registered: BTreeMap<String, ServiceRegistration> = BTreeMap::new();
+    let mut last_multicast_reply: BTreeMap<String, Instant> = BTreeMap::new();
     let mut pending: Vec<PendingWait> = Vec::new();
     let mut buf = [0u8; MAX_MDNS_PACKET_BYTES];
     let mut last_prune = Instant::now();
@@ -308,10 +364,19 @@ fn run_core_loop<T: MdnsTransport>(
                 }
                 IpcRequest::Unregister { instance_name } => {
                     let key = instance_name.trim_end_matches('.').to_ascii_lowercase();
-                    if let Some(reg) = registered.remove(&key)
-                        && let Ok(goodbye) = encode_service_announcement(&reg, Some(0))
-                    {
-                        let _ = transport.send_multicast(&goodbye);
+                    last_multicast_reply.remove(&key);
+                    if let Some(reg) = registered.remove(&key) {
+                        let host_shared = registered.values().any(|other| {
+                            other
+                                .hostname
+                                .trim_end_matches('.')
+                                .eq_ignore_ascii_case(reg.hostname.trim_end_matches('.'))
+                        });
+                        if let Ok(goodbye) =
+                            encode_service_announcement_opts(&reg, Some(0), !host_shared)
+                        {
+                            let _ = transport.send_multicast(&goodbye);
+                        }
                     }
                     let _ = msg.reply.send(IpcResponse::Ok);
                 }
@@ -330,7 +395,7 @@ fn run_core_loop<T: MdnsTransport>(
                     pending.push(PendingWait::Browse {
                         service_type,
                         deadline: now + Duration::from_millis(u64::from(clamped)),
-                        followup_sent: false,
+                        sent_followups: BTreeSet::new(),
                         reply: msg.reply,
                     });
                 }
@@ -371,12 +436,21 @@ fn run_core_loop<T: MdnsTransport>(
             if pkt.is_response {
                 cache.ingest_packet(&pkt, src_ip, now);
             } else {
-                // Answer any registered services matching incoming queries
-                for reg in registered.values() {
-                    if pkt.questions.iter().any(|q| reg.matches_question(&q.name))
-                        && let Ok(resp) = encode_service_announcement(reg, None)
+                // Answer any registered services matching incoming queries, respecting RFC 6762
+                // >= 1s multicast response rate limiting per service.
+                for (key, reg) in &registered {
+                    if !pkt.questions.iter().any(|q| reg.matches_question(&q.name)) {
+                        continue;
+                    }
+                    if last_multicast_reply
+                        .get(key)
+                        .is_some_and(|t| now.duration_since(*t) < MULTICAST_REPLY_MIN_INTERVAL)
                     {
+                        continue;
+                    }
+                    if let Ok(resp) = encode_service_announcement(reg, None) {
                         let _ = transport.send_multicast(&resp);
+                        last_multicast_reply.insert(key.clone(), now);
                     }
                 }
             }
@@ -390,18 +464,19 @@ fn run_core_loop<T: MdnsTransport>(
                 PendingWait::Browse {
                     service_type,
                     deadline,
-                    followup_sent,
+                    sent_followups,
                     ..
                 } => {
-                    if !*followup_sent {
-                        let followups = cache.incomplete_queries(now);
-                        if !followups.is_empty() {
-                            for chunk in followups.chunks(MAX_QUESTIONS_PER_PACKET) {
-                                if let Ok(q) = encode_query(chunk) {
-                                    let _ = transport.send_multicast(&q);
-                                }
+                    let followups: Vec<_> = cache
+                        .incomplete_queries(now)
+                        .into_iter()
+                        .filter(|q| sent_followups.insert((q.name.to_ascii_lowercase(), q.qtype)))
+                        .collect();
+                    if !followups.is_empty() {
+                        for chunk in followups.chunks(MAX_QUESTIONS_PER_PACKET) {
+                            if let Ok(q) = encode_query(chunk) {
+                                let _ = transport.send_multicast(&q);
                             }
-                            *followup_sent = true;
                         }
                     }
                     if now >= *deadline {
@@ -454,8 +529,11 @@ fn run_core_loop<T: MdnsTransport>(
     }
 
     // Emit RFC 6762 goodbyes for all registered services on clean shutdown
+    let mut goodbye_hosts: BTreeSet<String> = BTreeSet::new();
     for reg in registered.values() {
-        if let Ok(goodbye) = encode_service_announcement(reg, Some(0)) {
+        let host_key = reg.hostname.trim_end_matches('.').to_ascii_lowercase();
+        let include_a = goodbye_hosts.insert(host_key);
+        if let Ok(goodbye) = encode_service_announcement_opts(reg, Some(0), include_a) {
             let _ = transport.send_multicast(&goodbye);
         }
     }

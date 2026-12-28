@@ -5,7 +5,7 @@
 
 use crate::wire::{
     DnsPacket, DnsQuestion, DnsRecord, QTYPE_A, QTYPE_SRV, QTYPE_TXT, SERVICE_DNSSD_ENUM,
-    is_lan_ipv4,
+    is_lan_ipv4, is_lan_ipv6, sanitize_display_name,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 pub const MAX_CACHED_SERVICES: usize = 256;
 pub const MAX_CACHED_HOSTS: usize = 256;
+pub const MAX_SUBTYPES_PER_SERVICE: usize = 16;
+const MAX_CACHE_TTL_SECS: u32 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedService {
@@ -38,7 +40,7 @@ struct InstanceState {
     srv_expires: Option<Instant>,
     txt: BTreeMap<String, Option<String>>,
     txt_expires: Option<Instant>,
-    fallback_sender_ip: Option<Ipv4Addr>,
+    fallback_sender_ip: Option<(Ipv4Addr, Instant)>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +93,11 @@ impl ServiceCache {
                         continue;
                     }
                     let (base_service, subtype) = split_subtype_service(&norm_name);
-                    let key = target.trim_end_matches('.').to_ascii_lowercase();
+                    let clean_target = sanitize_display_name(target.trim_end_matches('.'));
+                    if clean_target.is_empty() {
+                        continue;
+                    }
+                    let key = clean_target.to_ascii_lowercase();
                     if *ttl == 0 {
                         if let Some(sub) = subtype {
                             if let Some(entry) = self.instances.get_mut(&key) {
@@ -110,12 +116,12 @@ impl ServiceCache {
                             continue;
                         }
                     }
-                    let expires = now + Duration::from_secs(u64::from((*ttl).min(7200)));
+                    let expires = now + Duration::from_secs(u64::from((*ttl).min(MAX_CACHE_TTL_SECS)));
                     let entry = self
                         .instances
                         .entry(key)
                         .or_insert_with(|| InstanceState {
-                            instance_name: target.trim_end_matches('.').to_string(),
+                            instance_name: clean_target.clone(),
                             service_type: base_service.clone(),
                             subtypes: BTreeSet::new(),
                             ptr_expires: None,
@@ -124,15 +130,17 @@ impl ServiceCache {
                             srv_expires: None,
                             txt: BTreeMap::new(),
                             txt_expires: None,
-                            fallback_sender_ip: sender_lan,
+                            fallback_sender_ip: sender_lan.map(|ip| (ip, expires)),
                         });
                     entry.service_type = base_service;
                     entry.ptr_expires = Some(expires);
-                    if let Some(sub) = subtype {
+                    if let Some(sub) = subtype
+                        && entry.subtypes.len() < MAX_SUBTYPES_PER_SERVICE
+                    {
                         entry.subtypes.insert(sub);
                     }
-                    if entry.fallback_sender_ip.is_none() {
-                        entry.fallback_sender_ip = sender_lan;
+                    if let Some(ip) = sender_lan {
+                        entry.fallback_sender_ip = Some((ip, expires));
                     }
                 }
                 DnsRecord::Srv {
@@ -142,7 +150,12 @@ impl ServiceCache {
                     ttl,
                     ..
                 } => {
-                    let key = name.trim_end_matches('.').to_ascii_lowercase();
+                    let clean_name = sanitize_display_name(name.trim_end_matches('.'));
+                    let clean_target = sanitize_display_name(target.trim_end_matches('.'));
+                    if clean_name.is_empty() || clean_target.is_empty() || *port == 0 {
+                        continue;
+                    }
+                    let key = clean_name.to_ascii_lowercase();
                     if *ttl == 0 {
                         if let Some(entry) = self.instances.get_mut(&key) {
                             entry.hostname = None;
@@ -159,13 +172,13 @@ impl ServiceCache {
                             continue;
                         }
                     }
-                    let expires = now + Duration::from_secs(u64::from((*ttl).min(7200)));
+                    let expires = now + Duration::from_secs(u64::from((*ttl).min(MAX_CACHE_TTL_SECS)));
                     let entry = self
                         .instances
                         .entry(key)
                         .or_insert_with(|| InstanceState {
-                            instance_name: name.trim_end_matches('.').to_string(),
-                            service_type: infer_service_type(name),
+                            instance_name: clean_name.clone(),
+                            service_type: infer_service_type(&clean_name),
                             subtypes: BTreeSet::new(),
                             ptr_expires: None,
                             hostname: None,
@@ -173,17 +186,21 @@ impl ServiceCache {
                             srv_expires: None,
                             txt: BTreeMap::new(),
                             txt_expires: None,
-                            fallback_sender_ip: sender_lan,
+                            fallback_sender_ip: sender_lan.map(|ip| (ip, expires)),
                         });
-                    entry.hostname = Some(target.trim_end_matches('.').to_string());
+                    entry.hostname = Some(clean_target);
                     entry.port = Some(*port);
                     entry.srv_expires = Some(expires);
-                    if entry.fallback_sender_ip.is_none() {
-                        entry.fallback_sender_ip = sender_lan;
+                    if let Some(ip) = sender_lan {
+                        entry.fallback_sender_ip = Some((ip, expires));
                     }
                 }
                 DnsRecord::Txt { name, entries, ttl } => {
-                    let key = name.trim_end_matches('.').to_ascii_lowercase();
+                    let clean_name = sanitize_display_name(name.trim_end_matches('.'));
+                    if clean_name.is_empty() {
+                        continue;
+                    }
+                    let key = clean_name.to_ascii_lowercase();
                     if *ttl == 0 {
                         if let Some(entry) = self.instances.get_mut(&key) {
                             entry.txt.clear();
@@ -199,13 +216,13 @@ impl ServiceCache {
                             continue;
                         }
                     }
-                    let expires = now + Duration::from_secs(u64::from((*ttl).min(7200)));
+                    let expires = now + Duration::from_secs(u64::from((*ttl).min(MAX_CACHE_TTL_SECS)));
                     let entry = self
                         .instances
                         .entry(key)
                         .or_insert_with(|| InstanceState {
-                            instance_name: name.trim_end_matches('.').to_string(),
-                            service_type: infer_service_type(name),
+                            instance_name: clean_name.clone(),
+                            service_type: infer_service_type(&clean_name),
                             subtypes: BTreeSet::new(),
                             ptr_expires: None,
                             hostname: None,
@@ -213,7 +230,7 @@ impl ServiceCache {
                             srv_expires: None,
                             txt: BTreeMap::new(),
                             txt_expires: None,
-                            fallback_sender_ip: sender_lan,
+                            fallback_sender_ip: sender_lan.map(|ip| (ip, expires)),
                         });
                     entry.txt = entries.clone();
                     entry.txt_expires = Some(expires);
@@ -222,7 +239,10 @@ impl ServiceCache {
                     if !is_lan_ipv4(*ip) {
                         continue;
                     }
-                    let key = name.trim_end_matches('.').to_ascii_lowercase();
+                    let key = sanitize_display_name(name.trim_end_matches('.')).to_ascii_lowercase();
+                    if key.is_empty() {
+                        continue;
+                    }
                     if *ttl == 0 {
                         if let Some(h) = self.hosts.get_mut(&key) {
                             h.ipv4 = None;
@@ -235,7 +255,7 @@ impl ServiceCache {
                             continue;
                         }
                     }
-                    let expires = now + Duration::from_secs(u64::from((*ttl).min(7200)));
+                    let expires = now + Duration::from_secs(u64::from((*ttl).min(MAX_CACHE_TTL_SECS)));
                     let h = self.hosts.entry(key).or_insert(HostState {
                         ipv4: None,
                         ipv6: None,
@@ -243,7 +263,13 @@ impl ServiceCache {
                     h.ipv4 = Some((*ip, expires));
                 }
                 DnsRecord::Aaaa { name, ip, ttl } => {
-                    let key = name.trim_end_matches('.').to_ascii_lowercase();
+                    if !is_lan_ipv6(*ip) {
+                        continue;
+                    }
+                    let key = sanitize_display_name(name.trim_end_matches('.')).to_ascii_lowercase();
+                    if key.is_empty() {
+                        continue;
+                    }
                     if *ttl == 0 {
                         if let Some(h) = self.hosts.get_mut(&key) {
                             h.ipv6 = None;
@@ -256,7 +282,7 @@ impl ServiceCache {
                             continue;
                         }
                     }
-                    let expires = now + Duration::from_secs(u64::from((*ttl).min(7200)));
+                    let expires = now + Duration::from_secs(u64::from((*ttl).min(MAX_CACHE_TTL_SECS)));
                     let h = self.hosts.entry(key).or_insert(HostState {
                         ipv4: None,
                         ipv6: None,
@@ -297,6 +323,7 @@ impl ServiceCache {
                 }
             }
             if let Some(host) = &inst.hostname
+                && inst.srv_expires.is_some_and(|e| e > now)
                 && self.resolve_host(host, now).is_none()
             {
                 let k = (host.to_ascii_lowercase(), QTYPE_A);
@@ -360,16 +387,16 @@ impl ServiceCache {
     }
 
     fn build_resolved(&self, inst: &InstanceState, now: Instant) -> Option<ResolvedService> {
-        let srv_valid = inst.srv_expires.is_some_and(|e| e > now);
-        let ptr_valid = inst.ptr_expires.is_some_and(|e| e > now);
-        if !srv_valid && !ptr_valid {
+        // Require a non-expired SRV record so stale hostname/port is never returned.
+        if !inst.srv_expires.is_some_and(|e| e > now) {
             return None;
         }
         let port = inst.port?;
         let hostname = inst.hostname.clone()?;
-        let ip = self
-            .resolve_host(&hostname, now)
-            .or(inst.fallback_sender_ip);
+        let fallback = inst
+            .fallback_sender_ip
+            .and_then(|(ip, exp)| (exp > now).then_some(ip));
+        let ip = self.resolve_host(&hostname, now).or(fallback);
         let ipv6 = self.resolve_host_v6(&hostname, now);
         let txt = if inst.txt_expires.is_some_and(|e| e > now) {
             inst.txt.clone()

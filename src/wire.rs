@@ -110,9 +110,15 @@ impl ServiceRegistration {
     }
 }
 
-/// Returns `true` only for RFC 1918 private LAN and RFC 3927 link-local IPv4 addresses.
+/// Returns `true` only for RFC 1918 private LAN and non-metadata RFC 3927 link-local IPv4.
 pub fn is_lan_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_private() || ip.is_link_local()
+    ip.is_private() || (ip.is_link_local() && ip != Ipv4Addr::new(169, 254, 169, 254))
+}
+
+/// Returns `true` only for IPv6 link-local (`fe80::/10`) or ULA (`fc00::/7`).
+pub fn is_lan_ipv6(ip: Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    (seg0 & 0xFFC0) == 0xFE80 || (seg0 & 0xFE00) == 0xFC00
 }
 
 pub fn sanitize_display_name(raw: &str) -> String {
@@ -358,6 +364,14 @@ pub fn encode_service_announcement(
     reg: &ServiceRegistration,
     ttl_override: Option<u32>,
 ) -> Result<Vec<u8>, String> {
+    encode_service_announcement_opts(reg, ttl_override, true)
+}
+
+pub fn encode_service_announcement_opts(
+    reg: &ServiceRegistration,
+    ttl_override: Option<u32>,
+    include_a: bool,
+) -> Result<Vec<u8>, String> {
     let ttl = ttl_override.unwrap_or(reg.ttl);
     let svc = reg.service_type.trim_end_matches('.');
     let instance = reg.full_instance_name();
@@ -374,7 +388,8 @@ pub fn encode_service_announcement(
     let ancount = (if include_enum { 1usize } else { 0 })
         + 1 // base PTR
         + valid_subtypes.len()
-        + 3; // SRV + TXT + A
+        + 2 // SRV + TXT
+        + usize::from(include_a);
     if ancount > MAX_RR_PER_PACKET {
         return Err("service announcement exceeds RR limit".into());
     }
@@ -393,7 +408,9 @@ pub fn encode_service_announcement(
     }
     push_srv_rr(&mut buf, &instance, reg.port, &reg.hostname, ttl)?;
     push_txt_rr(&mut buf, &instance, &reg.txt, ttl)?;
-    push_a_rr(&mut buf, &reg.hostname, reg.ip, ttl)?;
+    if include_a {
+        push_a_rr(&mut buf, &reg.hostname, reg.ip, ttl)?;
+    }
 
     if buf.len() > MAX_MDNS_PACKET_BYTES {
         return Err("encoded announcement exceeds MAX_MDNS_PACKET_BYTES".into());

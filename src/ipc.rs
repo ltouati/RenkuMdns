@@ -46,13 +46,32 @@ pub enum IpcResponse {
     Error { message: String },
 }
 
+/// Returns a user-private runtime directory for RenkuOS daemon sockets (never directly in `/tmp`).
+pub fn private_runtime_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("renku");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let haiku_settings = PathBuf::from(&home).join("config/settings");
+        if haiku_settings.exists() {
+            return PathBuf::from(&home).join("config/var/run/renku");
+        }
+        return PathBuf::from(home).join(".cache/renku-run");
+    }
+    PathBuf::from("/boot/home/config/var/run/renku")
+}
+
 pub fn default_socket_path() -> PathBuf {
     if let Ok(p) = std::env::var("RENKU_MDNSD_SOCKET")
         && !p.is_empty()
     {
         return PathBuf::from(p);
     }
-    std::env::temp_dir().join(DEFAULT_SOCKET_NAME)
+    private_runtime_dir().join(DEFAULT_SOCKET_NAME)
 }
 
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), String> {

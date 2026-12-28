@@ -3,12 +3,12 @@
 
 #![forbid(unsafe_code)]
 
-use renku_mdns::cache::ServiceCache;
+use renku_mdns::cache::{MAX_SUBTYPES_PER_SERVICE, ServiceCache};
 use renku_mdns::wire::{
     DnsQuestion, DnsRecord, QTYPE_A, QTYPE_PTR, QTYPE_SRV, QTYPE_TXT, SERVICE_AIRPRINT_IPP,
     SERVICE_IPP, SERVICE_IPPS, ServiceRegistration, decode_dns_name, encode_a_announcement,
     encode_dns_name, encode_ptr_query, encode_query, encode_service_announcement, is_lan_ipv4,
-    parse_packet, parse_txt_rdata,
+    is_lan_ipv6, parse_packet, parse_txt_rdata,
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -237,6 +237,12 @@ fn filters_non_lan_ipv4_and_encodes_multi_question_queries() {
     assert!(is_lan_ipv4(Ipv4Addr::new(169, 254, 12, 34)));
     assert!(!is_lan_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
     assert!(!is_lan_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+    assert!(!is_lan_ipv4(Ipv4Addr::new(169, 254, 169, 254)));
+
+    assert!(is_lan_ipv6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)));
+    assert!(is_lan_ipv6(Ipv6Addr::new(0xfd12, 0, 0, 0, 0, 0, 0, 1)));
+    assert!(!is_lan_ipv6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)));
+    assert!(!is_lan_ipv6(Ipv6Addr::LOCALHOST));
 
     let q = encode_query(&[
         DnsQuestion {
@@ -253,4 +259,48 @@ fn filters_non_lan_ipv4_and_encodes_multi_question_queries() {
     .expect("encode multi-question");
     let parsed = parse_packet(&q).expect("parse multi-question");
     assert_eq!(parsed.questions.len(), 2);
+}
+
+#[test]
+fn cache_filters_non_lan_aaaa_caps_subtypes_and_requires_unexpired_srv() {
+    let mut cache = ServiceCache::new();
+    let now = Instant::now();
+    let sender = Ipv4Addr::new(192, 168, 1, 50);
+    let instance = "Epson EcoTank._ipp._tcp.local";
+    let host = "epson.local";
+
+    // Register more subtypes than MAX_SUBTYPES_PER_SERVICE
+    let mut ptr_rdata = Vec::new();
+    encode_dns_name(instance, &mut ptr_rdata).unwrap();
+    for i in 0..(MAX_SUBTYPES_PER_SERVICE + 8) {
+        let sub_name = format!("_sub{i}._sub.{SERVICE_IPP}");
+        let pkt = build_response_packet(&[(&sub_name, QTYPE_PTR, 120, ptr_rdata.clone())]);
+        cache.ingest_packet(&parse_packet(&pkt).unwrap(), sender, now);
+    }
+
+    // Add SRV with short 5s TTL + global IPv6 AAAA (must be ignored)
+    let mut srv_rdata = Vec::new();
+    srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+    srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+    srv_rdata.extend_from_slice(&631u16.to_be_bytes());
+    encode_dns_name(host, &mut srv_rdata).unwrap();
+    let global_v6 = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+    let pkt = build_response_packet(&[
+        (instance, QTYPE_SRV, 5, srv_rdata),
+        (host, 28, 120, global_v6.octets().to_vec()),
+    ]);
+    cache.ingest_packet(&parse_packet(&pkt).unwrap(), sender, now);
+
+    let resolved = cache.resolved_services(SERVICE_IPP, now);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].subtypes.len(), MAX_SUBTYPES_PER_SERVICE);
+    assert_eq!(resolved[0].ipv6, None, "global IPv6 must not be cached");
+
+    // After SRV expires (6s > 5s) even though PTR TTL=120s is still valid, service is not returned
+    assert!(
+        cache
+            .resolved_services(SERVICE_IPP, now + Duration::from_secs(6))
+            .is_empty(),
+        "expired SRV must not be returned"
+    );
 }

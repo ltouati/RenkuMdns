@@ -7,8 +7,9 @@ use renku_mdns::client::MdnsClient;
 use renku_mdns::daemon::{MdnsTransport, spawn_daemon};
 use renku_mdns::ipc::{IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, read_frame, write_frame};
 use renku_mdns::wire::{
-    DnsRecord, SERVICE_IPPS, ServiceRegistration, encode_ptr_query, encode_service_announcement,
-    parse_packet,
+    DnsRecord, QTYPE_A, QTYPE_PTR, QTYPE_SRV, QTYPE_TXT, SERVICE_IPP, SERVICE_IPPS,
+    ServiceRegistration, encode_a_announcement, encode_dns_name, encode_ptr_query,
+    encode_service_announcement, parse_packet,
 };
 use std::collections::VecDeque;
 use std::io::Cursor;
@@ -171,6 +172,167 @@ fn daemon_handles_register_query_response_browse_and_goodbye() {
             }))),
         "unregister must emit TTL=0 goodbye packet"
     );
+
+    handle.stop();
+    let _ = std::fs::remove_dir_all(&sock_dir);
+}
+
+fn build_resp(records: &[(&str, u16, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    let count = records.len() as u16;
+    pkt.extend_from_slice(&[0, 0, 0x84, 0x00, 0, 0]);
+    pkt.extend_from_slice(&count.to_be_bytes());
+    pkt.extend_from_slice(&[0, 0, 0, 0]);
+    for (name, rtype, ttl, rdata) in records {
+        encode_dns_name(name, &mut pkt).unwrap();
+        pkt.extend_from_slice(&rtype.to_be_bytes());
+        pkt.extend_from_slice(&0x0001u16.to_be_bytes());
+        pkt.extend_from_slice(&ttl.to_be_bytes());
+        pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(rdata);
+    }
+    pkt
+}
+
+#[test]
+fn daemon_performs_three_stage_followup_preserves_shared_host_and_rejects_bad_register() {
+    let sock_dir = std::env::temp_dir().join(format!(
+        "renku-mdns-hardening-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&sock_dir);
+    let _ = std::fs::create_dir_all(&sock_dir);
+    let sock_path = sock_dir.join("mdnsd.sock");
+
+    let net = MockNet::default();
+    let handle = spawn_daemon(sock_path.clone(), net.clone()).expect("spawn daemon");
+
+    // Second daemon must fail rather than hijacking the active socket
+    assert!(
+        spawn_daemon(sock_path.clone(), net.clone()).is_err(),
+        "second daemon must not unlink an active listening socket"
+    );
+
+    let client = MdnsClient::new(sock_path.clone());
+
+    // Oversized TXT entry (>255 bytes) must fail fast at Register
+    let bad_reg = ServiceRegistration {
+        instance_label: "Bad".into(),
+        service_type: SERVICE_IPP.into(),
+        subtypes: vec![],
+        hostname: "renku.local".into(),
+        ip: Ipv4Addr::new(192, 168, 86, 33),
+        port: 631,
+        txt: vec!["x".repeat(300)],
+        ttl: 120,
+    };
+    assert!(client.register(bad_reg).is_err());
+
+    // Register two services sharing renku.local; unregistering one must NOT send A TTL=0
+    let svc1 = ServiceRegistration {
+        instance_label: "Svc One".into(),
+        service_type: "_airplay._tcp.local".into(),
+        subtypes: vec![],
+        hostname: "renku.local".into(),
+        ip: Ipv4Addr::new(192, 168, 86, 33),
+        port: 7000,
+        txt: vec!["vv=2".into()],
+        ttl: 120,
+    };
+    let svc2 = ServiceRegistration {
+        instance_label: "Svc Two".into(),
+        service_type: "_raop._tcp.local".into(),
+        subtypes: vec![],
+        hostname: "renku.local".into(),
+        ip: Ipv4Addr::new(192, 168, 86, 33),
+        port: 7001,
+        txt: vec!["tp=UDP".into()],
+        ttl: 120,
+    };
+    client.register(svc1.clone()).expect("register svc1");
+    client.register(svc2.clone()).expect("register svc2");
+    std::thread::sleep(Duration::from_millis(25));
+    let _ = net.take_outbound();
+
+    client.unregister(&svc1.full_instance_name()).expect("unregister svc1");
+    std::thread::sleep(Duration::from_millis(25));
+    let goodbyes = net.take_outbound();
+    assert!(
+        goodbyes.iter().any(|p| parse_packet(p).is_ok_and(|d| d.is_response
+            && !d.records.iter().any(|r| matches!(r, DnsRecord::A { .. })))),
+        "shared-hostname goodbye must omit A TTL=0"
+    );
+
+    // Three-stage PTR -> SRV+TXT -> A browse via daemon
+    let sender = Ipv4Addr::new(192, 168, 86, 200);
+    let real_ip = Ipv4Addr::new(192, 168, 86, 88);
+    let inst = "Brother HL._ipp._tcp.local";
+    let host = "brother-hl.local";
+    let mut ptr_rdata = Vec::new();
+    encode_dns_name(inst, &mut ptr_rdata).unwrap();
+    let ptr_pkt = build_resp(&[(SERVICE_IPP, QTYPE_PTR, 120, ptr_rdata)]);
+
+    let mut srv_rdata = Vec::new();
+    srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+    srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+    srv_rdata.extend_from_slice(&631u16.to_be_bytes());
+    encode_dns_name(host, &mut srv_rdata).unwrap();
+    let txt_rdata = b"\x0crp=ipp/print".to_vec();
+    let srv_pkt = build_resp(&[
+        (inst, QTYPE_SRV, 120, srv_rdata),
+        (inst, QTYPE_TXT, 120, txt_rdata),
+    ]);
+    let a_pkt = encode_a_announcement(host, real_ip, 120).unwrap();
+
+    let net_bg = net.clone();
+    let feeder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        net_bg.push_inbound(ptr_pkt, sender);
+        // Wait until daemon emits SRV/TXT follow-up
+        let mut saw_srv_q = false;
+        for _ in 0..40 {
+            let out = net_bg.take_outbound();
+            if out.iter().any(|p| {
+                parse_packet(p).is_ok_and(|d| {
+                    d.questions
+                        .iter()
+                        .any(|q| q.qtype == QTYPE_SRV && q.name.eq_ignore_ascii_case(inst))
+                })
+            }) {
+                saw_srv_q = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_srv_q, "daemon must emit SRV follow-up after PTR");
+        net_bg.push_inbound(srv_pkt, sender);
+
+        // Wait until daemon emits A follow-up for brother-hl.local
+        let mut saw_a_q = false;
+        for _ in 0..40 {
+            let out = net_bg.take_outbound();
+            if out.iter().any(|p| {
+                parse_packet(p).is_ok_and(|d| {
+                    d.questions
+                        .iter()
+                        .any(|q| q.qtype == QTYPE_A && q.name.eq_ignore_ascii_case(host))
+                })
+            }) {
+                saw_a_q = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_a_q, "daemon must emit A follow-up after SRV");
+        net_bg.push_inbound(a_pkt, sender);
+    });
+
+    let found = client
+        .browse(SERVICE_IPP, Duration::from_millis(450))
+        .expect("3-stage browse");
+    feeder.join().expect("feeder thread");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].ip, Some(real_ip));
 
     handle.stop();
     let _ = std::fs::remove_dir_all(&sock_dir);

@@ -9,6 +9,7 @@ use crate::wire::{
     MAX_MDNS_PACKET_BYTES, MAX_QUESTIONS_PER_PACKET, MDNS_ADDR, MDNS_PORT, ServiceRegistration,
     encode_ptr_query, encode_query, is_lan_ipv4, parse_packet,
 };
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -128,7 +129,7 @@ pub fn browse_direct(service_types: &[&str], budget: Duration) -> Vec<ResolvedSe
     let deadline = Instant::now() + clamped;
     let mut cache = ServiceCache::new();
     let mut buf = [0u8; MAX_MDNS_PACKET_BYTES];
-    let mut sent_followups = false;
+    let mut sent_followups: BTreeSet<(String, u16)> = BTreeSet::new();
 
     while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
         if rem.is_zero() {
@@ -141,15 +142,16 @@ pub fn browse_direct(service_types: &[&str], budget: Duration) -> Vec<ResolvedSe
         {
             cache.ingest_packet(&pkt, *v4.ip(), Instant::now());
         }
-        if !sent_followups {
-            let followups = cache.incomplete_queries(Instant::now());
-            if !followups.is_empty() {
-                for chunk in followups.chunks(MAX_QUESTIONS_PER_PACKET) {
-                    if let Ok(q) = encode_query(chunk) {
-                        let _ = sock.send_to(&q, target);
-                    }
+        let followups: Vec<_> = cache
+            .incomplete_queries(Instant::now())
+            .into_iter()
+            .filter(|q| sent_followups.insert((q.name.to_ascii_lowercase(), q.qtype)))
+            .collect();
+        if !followups.is_empty() {
+            for chunk in followups.chunks(MAX_QUESTIONS_PER_PACKET) {
+                if let Ok(q) = encode_query(chunk) {
+                    let _ = sock.send_to(&q, target);
                 }
-                sent_followups = true;
             }
         }
     }
