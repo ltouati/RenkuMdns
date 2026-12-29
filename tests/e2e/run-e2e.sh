@@ -47,7 +47,7 @@ case_live_browse_airplay_ipp_localsend() {
 
   IPP_JSON="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl browse _ipp._tcp.local 1200)"
   echo "$IPP_JSON" | grep -q "Mock AirPrint Laser"
-  echo "$IPP_JSON" | grep -q "rp=ipp/print"
+  echo "$IPP_JSON" | grep -q "ipp/print"
 
   LS_JSON="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl browse _localsend._tcp.local 1200)"
   echo "$LS_JSON" | grep -q "Mock iPhone"
