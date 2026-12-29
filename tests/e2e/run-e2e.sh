@@ -6,7 +6,9 @@
 
 set -euo pipefail
 
-SOCK_PATH="/tmp/renku-mdnsd-e2e.sock"
+SOCK_DIR="/boot/home/config/var/run/renku/e2e"
+mkdir -p "$SOCK_DIR"
+SOCK_PATH="$SOCK_DIR/renku-mdnsd-e2e.sock"
 rm -f "$SOCK_PATH"
 TARGET_ARGS=()
 if [ -n "${RENKU_MOCK_MDNS_PORT:-}" ]; then
