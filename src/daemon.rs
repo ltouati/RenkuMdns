@@ -64,6 +64,17 @@ impl UdpMdnsTransport {
             current_timeout: Some(initial_timeout),
         })
     }
+    pub fn with_target(mut self, target: SocketAddrV4) -> Result<Self, String> {
+        let ip = *target.ip();
+        if !(is_lan_ipv4(ip) || ip.is_loopback() || ip.is_multicast()) {
+            return Err(format!("refusing non-LAN mDNS target {target}"));
+        }
+        if target.port() == 0 {
+            return Err("mDNS target port must be non-zero".into());
+        }
+        self.target = target;
+        Ok(self)
+    }
 }
 
 impl MdnsTransport for UdpMdnsTransport {

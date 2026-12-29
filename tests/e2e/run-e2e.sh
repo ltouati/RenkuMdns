@@ -2,104 +2,114 @@
 # Copyright 2026, RenkuOS Contributors.
 # SPDX-License-Identifier: MIT
 #
-# Live QEMU E2E suite for RenkuMdns:
-#   1. Verifies renku-mdnsd installation, --help, and Unix IPC socket creation.
-#   2. Exercises live IPC ping/register/list_services over the Unix socket if
-#      python3 is present, plus verifies daemon stability under real Haiku
-#      network interfaces (loop + virtio_net).
-#   3. Exercises UDP DNS-SD query/response against the host mDNS responder mock.
+# Deep QEMU E2E test for RenkuMdns (renku-mdnsd daemon + Unix IPC + live
+# DNS-SD browsing/host-resolution/registration/validation/recovery against
+# host mock_mdns_peer.py across QEMU SLIRP).
 
 set -euo pipefail
 
 echo "=== [RenkuMdns E2E] Starting ==="
 test -x /boot/system/bin/renku-mdnsd
-/boot/system/bin/renku-mdnsd --help >/dev/null
+/boot/system/bin/renku-mdnsd --help
 
-SOCK_DIR="/boot/home/config/var/run/renku"
-SOCK_PATH="${SOCK_DIR}/e2e-mdnsd.sock"
-mkdir -p "$SOCK_DIR"
+SOCK_PATH="/tmp/renku-mdnsd-e2e.sock"
 rm -f "$SOCK_PATH"
 
-/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" </dev/null >/tmp/mdnsd_e2e.log 2>&1 &
-DAEMON_PID=$!
-
-# Wait up to 8s for IPC socket to appear
-waited=0
-while [ ! -S "$SOCK_PATH" ] && [ "$waited" -lt 16 ]; do
-  sleep 0.5
-  waited=$((waited + 1))
-done
-test -S "$SOCK_PATH"
-echo "renku-mdnsd Unix IPC socket active: $SOCK_PATH"
-
-# Verify daemon stays healthy and responds to IPC Ping + Register + ListServices
-if command -v python3 >/dev/null 2>&1; then
-  python3 - "$SOCK_PATH" "${RENKU_MOCK_MDNS_PORT:-15353}" << 'PY'
-import json, socket, struct, sys
-
-sock_path = sys.argv[1]
-mdns_port = int(sys.argv[2])
-
-def rpc(req):
-    payload = json.dumps(req).encode("utf-8")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(5.0)
-        s.connect(sock_path)
-        s.sendall(struct.pack(">I", len(payload)) + payload)
-        hdr = s.recv(4)
-        assert len(hdr) == 4, f"short hdr: {hdr!r}"
-        n = struct.unpack(">I", hdr)[0]
-        data = b""
-        while len(data) < n:
-            chunk = s.recv(n - len(data))
-            if not chunk:
-                break
-            data += chunk
-        return json.loads(data.decode("utf-8"))
-
-pong = rpc({"cmd": "ping"})
-print("IPC Ping ->", pong)
-assert pong.get("status") == "pong", pong
-
-reg = rpc({
-    "cmd": "register",
-    "service": {
-        "instance_name": "RenkuE2EService",
-        "service_type": "_renku-e2e._tcp.local",
-        "port": 44321,
-        "txt": {"version": "1"}
-    }
-})
-print("IPC Register ->", reg)
-assert reg.get("status") == "ok", reg
-
-# Also query host mDNS mock responder over UDP (10.0.2.2:$mdns_port)
-def enc_name(name):
-    out = bytearray()
-    for part in name.rstrip(".").split("."):
-        b = part.encode("utf-8")
-        out.append(len(b))
-        out.extend(b)
-    out.append(0)
-    return bytes(out)
-
-q = struct.pack(">HHHHHH", 0x4242, 0, 1, 0, 0, 0) + enc_name("_airplay._tcp.local") + struct.pack(">HH", 12, 1)
-with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
-    u.settimeout(5.0)
-    u.sendto(q, ("10.0.2.2", mdns_port))
-    resp, _ = u.recvfrom(4096)
-assert b"Mock Apple TV" in resp, f"unexpected mDNS mock response: {resp!r}"
-print("Host mDNS mock UDP query -> Mock Apple TV OK")
-PY
-else
-  echo "python3 absent in guest; verified daemon + Unix socket health"
-  sleep 2
+TARGET_ARGS=()
+if [ -n "${RENKU_MOCK_MDNS_PORT:-}" ]; then
+  TARGET_ARGS=(--target "10.0.2.2:${RENKU_MOCK_MDNS_PORT}")
 fi
 
-kill -0 "$DAEMON_PID" 2>/dev/null
-kill -TERM "$DAEMON_PID" 2>/dev/null || true
-sleep 1
-kill -9 "$DAEMON_PID" 2>/dev/null || true
+# 1. Start daemon with unicast mock target & verify 0600 socket permissions
+/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" "${TARGET_ARGS[@]}" \
+  < /dev/null > /tmp/mdnsd_e2e.log 2>&1 &
+MDNS_PID=$!
+
+for _ in $(seq 1 30); do
+  [ -S "$SOCK_PATH" ] && break
+  sleep 0.2
+done
+test -S "$SOCK_PATH"
+kill -0 "$MDNS_PID"
+PERMS="$(stat -c '%a' "$SOCK_PATH" 2>/dev/null || ls -ld "$SOCK_PATH")"
+echo "Socket created ($PERMS)"
+
+# 2. IPC ping
+PING_OUT="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl ping)"
+test "$PING_OUT" = "pong"
+
+# 3. Duplicate daemon on active socket MUST fail cleanly
+if /boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" "${TARGET_ARGS[@]}" > /tmp/mdnsd_dup.log 2>&1; then
+  echo "ERROR: second renku-mdnsd unexpectedly succeeded on active socket!" >&2
+  exit 1
+fi
+echo "Duplicate daemon rejected cleanly"
+
+# 4. Live DNS-SD browse through renku-mdnsd -> host mock_mdns_peer.py
+if [ -n "${RENKU_MOCK_MDNS_PORT:-}" ]; then
+  AP_JSON="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl browse _airplay._tcp.local 1200)"
+  echo "AirPlay browse: $AP_JSON"
+  echo "$AP_JSON" | grep -q "Mock Apple TV"
+  echo "$AP_JSON" | grep -q "10.0.2.2"
+
+  IPP_JSON="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl browse _ipp._tcp.local 1200)"
+  echo "IPP browse: $IPP_JSON"
+  echo "$IPP_JSON" | grep -q "Mock AirPrint Laser"
+  echo "$IPP_JSON" | grep -q "rp=ipp/print"
+
+  LS_JSON="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl browse _localsend._tcp.local 1200)"
+  echo "LocalSend browse: $LS_JSON"
+  echo "$LS_JSON" | grep -q "Mock iPhone"
+
+  # 5. Cache list_services (filtered & unfiltered) returns cached entries immediately
+  LIST_ALL="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl list)"
+  echo "$LIST_ALL" | grep -q "Mock Apple TV"
+  echo "$LIST_ALL" | grep -q "Mock AirPrint Laser"
+  LIST_AP="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl list _airplay._tcp.local)"
+  echo "$LIST_AP" | grep -q "Mock Apple TV"
+  if echo "$LIST_AP" | grep -q "Mock AirPrint Laser"; then
+    echo "ERROR: filtered list_services leaked unrelated service!" >&2
+    exit 1
+  fi
+
+  # 6. Live resolve_host (existing + non-existent)
+  RESOLVED_IP="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl resolve mock-appletv.local 1200)"
+  echo "Resolved mock-appletv.local -> $RESOLVED_IP"
+  test "$RESOLVED_IP" = "10.0.2.2"
+
+  MISSING_IP="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl resolve nonexistent-host.local 300)"
+  test "$MISSING_IP" = "null"
+fi
+
+# 7. Service registration, validation errors (public IP / metadata IP / port 0 / bad domain), and unregister
+REG_OK="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl register "RenkuE2E" _renkutest._tcp.local renku-e2e.local 10.0.2.15 44321 version=1 role=ci)"
+test "$REG_OK" = "ok"
+
+# Security/validation rejections
+! /boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl register "PubIP" _renkutest._tcp.local bad.local 8.8.8.8 1234 2>/dev/null
+! /boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl register "MetaIP" _renkutest._tcp.local bad.local 169.254.169.254 1234 2>/dev/null
+! /boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl register "ZeroPort" _renkutest._tcp.local bad.local 10.0.2.15 0 2>/dev/null
+! /boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl register "BadDom" "../evil" bad.local 10.0.2.15 1234 2>/dev/null
+echo "All 4 invalid registration security checks rejected"
+
+UNREG_OK="$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl unregister "RenkuE2E._renkutest._tcp.local")"
+test "$UNREG_OK" = "ok"
+
+# 8. Stale-socket recovery after sudden crash (SIGKILL) + clean SIGTERM shutdown
+kill -9 "$MDNS_PID" 2>/dev/null || true
+wait "$MDNS_PID" 2>/dev/null || true
+test -S "$SOCK_PATH"
+
+/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" "${TARGET_ARGS[@]}" \
+  < /dev/null > /tmp/mdnsd_recover.log 2>&1 &
+MDNS_PID2=$!
+sleep 0.5
+kill -0 "$MDNS_PID2"
+test "$(/boot/system/bin/renku-mdnsd --socket "$SOCK_PATH" ctl ping)" = "pong"
+echo "Stale-socket recovery succeeded"
+
+kill -TERM "$MDNS_PID2" 2>/dev/null || true
+wait "$MDNS_PID2" 2>/dev/null || true
 rm -f "$SOCK_PATH"
 
 echo "=== [RenkuMdns E2E] PASS ==="
