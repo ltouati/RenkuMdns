@@ -15,6 +15,7 @@ pub const MAX_DNS_NAME_BYTES: usize = 255;
 pub const MAX_RR_PER_PACKET: usize = 64;
 pub const MAX_QUESTIONS_PER_PACKET: usize = 16;
 pub const MAX_TXT_ENTRIES: usize = 64;
+pub const MAX_SUBTYPES_PER_SERVICE: usize = 16;
 
 pub const QTYPE_A: u16 = 1;
 pub const QTYPE_PTR: u16 = 12;
@@ -119,6 +120,15 @@ pub fn is_lan_ipv4(ip: Ipv4Addr) -> bool {
 pub fn is_lan_ipv6(ip: Ipv6Addr) -> bool {
     let seg0 = ip.segments()[0];
     (seg0 & 0xFFC0) == 0xFE80 || (seg0 & 0xFE00) == 0xFC00
+}
+
+/// Returns `true` if `label` is a valid single RFC 6763 DNS-SD subtype label (e.g. `_universal`).
+pub fn valid_subtype_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'/' && b != b'.')
 }
 
 pub fn sanitize_display_name(raw: &str) -> String {

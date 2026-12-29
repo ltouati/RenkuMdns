@@ -7,9 +7,10 @@ use crate::cache::ServiceCache;
 use crate::ipc::{IpcRequest, IpcResponse, read_frame, write_frame};
 use crate::log::{log_info, log_warn};
 use crate::wire::{
-    DnsQuestion, MAX_MDNS_PACKET_BYTES, MAX_QUESTIONS_PER_PACKET, MDNS_ADDR, MDNS_PORT, QTYPE_A,
-    QTYPE_PTR, ServiceRegistration, encode_query, encode_service_announcement,
-    encode_service_announcement_opts, is_lan_ipv4, parse_packet,
+    DnsQuestion, MAX_MDNS_PACKET_BYTES, MAX_QUESTIONS_PER_PACKET, MAX_SUBTYPES_PER_SERVICE,
+    MDNS_ADDR, MDNS_PORT, QTYPE_A, QTYPE_PTR, ServiceRegistration, encode_query,
+    encode_service_announcement, encode_service_announcement_opts, is_lan_ipv4, parse_packet,
+    valid_subtype_label,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 
 const MAX_CONCURRENT_CLIENTS: usize = 32;
 const MAX_BROWSE_TIMEOUT_MS: u32 = 5_000;
-const MAX_REGISTERED_SERVICES: usize = 64;
+pub const MAX_REGISTERED_SERVICES: usize = 64;
 const MULTICAST_REPLY_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 struct ClientSlotGuard {
@@ -39,6 +40,9 @@ impl Drop for ClientSlotGuard {
 pub trait MdnsTransport: Send + 'static {
     fn send_multicast(&mut self, packet: &[u8]) -> Result<(), String>;
     fn recv_packet(&mut self, buf: &mut [u8], timeout: Duration) -> Option<(usize, Ipv4Addr)>;
+    fn allows_source_ip(&self, src_ip: Ipv4Addr) -> bool {
+        is_lan_ipv4(src_ip)
+    }
 }
 
 pub struct UdpMdnsTransport {
@@ -95,6 +99,10 @@ impl MdnsTransport for UdpMdnsTransport {
             _ => None,
         }
     }
+
+    fn allows_source_ip(&self, src_ip: Ipv4Addr) -> bool {
+        is_lan_ipv4(src_ip) || (self.target.ip().is_loopback() && src_ip.is_loopback())
+    }
 }
 
 pub struct DaemonHandle {
@@ -104,13 +112,32 @@ pub struct DaemonHandle {
 }
 
 impl DaemonHandle {
+    pub fn wait(mut self) {
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+
     pub fn stop(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&self.socket_path);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
         let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for DaemonHandle {
+    fn drop(&mut self) {
+        if self.join.is_some() {
+            self.shutdown_inner();
+        }
     }
 }
 
@@ -168,6 +195,8 @@ pub fn validate_request(req: &IpcRequest) -> Result<(), IpcResponse> {
                 || !valid_dns_domain(&service.hostname)
                 || service.port == 0
                 || !is_lan_ipv4(service.ip)
+                || service.subtypes.len() > MAX_SUBTYPES_PER_SERVICE
+                || !service.subtypes.iter().all(|s| valid_subtype_label(s))
                 || encode_service_announcement(service, None).is_err()
             {
                 return Err(IpcResponse::Error {
@@ -194,6 +223,7 @@ pub fn validate_request(req: &IpcRequest) -> Result<(), IpcResponse> {
             }
             Ok(())
         }
+        IpcRequest::Shutdown => Ok(()),
     }
 }
 
@@ -237,6 +267,9 @@ pub fn spawn_daemon<T: MdnsTransport>(
 
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<CommandMsg>(64);
     let active_clients = Arc::new(AtomicUsize::new(0));
+
+    let active_clients_core = Arc::clone(&active_clients);
+    let socket_path_core = socket_path.clone();
 
     let listener_thread = std::thread::Builder::new()
         .name("mdnsd-ipc".into())
@@ -289,8 +322,19 @@ pub fn spawn_daemon<T: MdnsTransport>(
     let core_thread = std::thread::Builder::new()
         .name("mdnsd-core".into())
         .spawn(move || {
-            run_core_loop(transport, cmd_rx, stop_core);
+            let shutdown_replies = run_core_loop(transport, cmd_rx, stop_core);
+            let _ = UnixStream::connect(&socket_path_core);
             let _ = listener_thread.join();
+            let _ = std::fs::remove_file(&socket_path_core);
+            for reply in shutdown_replies {
+                let _ = reply.send(IpcResponse::Ok);
+            }
+            let drain_deadline = Instant::now() + Duration::from_millis(500);
+            while active_clients_core.load(Ordering::SeqCst) > 0
+                && Instant::now() < drain_deadline
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         })
         .map_err(|e| format!("failed to spawn core thread: {e}"))?;
 
@@ -337,15 +381,16 @@ fn run_core_loop<T: MdnsTransport>(
     mut transport: T,
     cmd_rx: mpsc::Receiver<CommandMsg>,
     stop: Arc<AtomicBool>,
-) {
+) -> Vec<SyncSender<IpcResponse>> {
     let mut cache = ServiceCache::new();
     let mut registered: BTreeMap<String, ServiceRegistration> = BTreeMap::new();
     let mut last_multicast_reply: BTreeMap<String, Instant> = BTreeMap::new();
     let mut pending: Vec<PendingWait> = Vec::new();
+    let mut shutdown_replies: Vec<SyncSender<IpcResponse>> = Vec::new();
     let mut buf = [0u8; MAX_MDNS_PACKET_BYTES];
     let mut last_prune = Instant::now();
 
-    while !stop.load(Ordering::SeqCst) {
+    'core: while !stop.load(Ordering::SeqCst) {
         // 1. Drain IPC commands
         while let Ok(msg) = cmd_rx.try_recv() {
             let now = Instant::now();
@@ -446,6 +491,12 @@ fn run_core_loop<T: MdnsTransport>(
                         });
                     }
                 }
+                IpcRequest::Shutdown => {
+                    log_info("mdnsd", "received IPC shutdown request");
+                    stop.store(true, Ordering::SeqCst);
+                    shutdown_replies.push(msg.reply);
+                    break 'core;
+                }
             }
         }
 
@@ -457,7 +508,7 @@ fn run_core_loop<T: MdnsTransport>(
             Duration::from_millis(10)
         };
         if let Some((n, src_ip)) = transport.recv_packet(&mut buf, recv_timeout)
-            && is_lan_ipv4(src_ip)
+            && transport.allows_source_ip(src_ip)
             && let Ok(pkt) = parse_packet(&buf[..n])
         {
             let now = Instant::now();
@@ -565,6 +616,26 @@ fn run_core_loop<T: MdnsTransport>(
         }
     }
 
+    // Fail any in-flight browse/resolve requests immediately rather than hanging until timeout
+    for wait in pending.drain(..) {
+        let reply = match wait {
+            PendingWait::Browse { reply, .. } | PendingWait::ResolveHost { reply, .. } => reply,
+        };
+        let _ = reply.send(IpcResponse::Error {
+            message: "daemon shutting down".into(),
+        });
+    }
+    while let Ok(msg) = cmd_rx.try_recv() {
+        match msg.req {
+            IpcRequest::Shutdown => shutdown_replies.push(msg.reply),
+            _ => {
+                let _ = msg.reply.send(IpcResponse::Error {
+                    message: "daemon shutting down".into(),
+                });
+            }
+        }
+    }
+
     // Emit RFC 6762 goodbyes for all registered services on clean shutdown
     let mut goodbye_hosts: BTreeSet<String> = BTreeSet::new();
     for reg in registered.values() {
@@ -574,4 +645,6 @@ fn run_core_loop<T: MdnsTransport>(
             let _ = transport.send_multicast(&goodbye);
         }
     }
+
+    shutdown_replies
 }

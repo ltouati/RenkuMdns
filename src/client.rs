@@ -6,8 +6,9 @@
 use crate::cache::{ResolvedService, ServiceCache};
 use crate::ipc::{IpcRequest, IpcResponse, default_socket_path, read_frame, write_frame};
 use crate::wire::{
-    MAX_MDNS_PACKET_BYTES, MAX_QUESTIONS_PER_PACKET, MDNS_ADDR, MDNS_PORT, ServiceRegistration,
-    encode_ptr_query, encode_query, is_lan_ipv4, parse_packet,
+    MAX_MDNS_PACKET_BYTES, MAX_QUESTIONS_PER_PACKET, MAX_SUBTYPES_PER_SERVICE, MDNS_ADDR,
+    MDNS_PORT, ServiceRegistration, encode_ptr_query, encode_query, is_lan_ipv4, parse_packet,
+    valid_subtype_label,
 };
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -110,16 +111,126 @@ impl MdnsClient {
             other => Err(format!("unexpected list_services response: {other:?}")),
         }
     }
+
+    pub fn shutdown(&self) -> Result<(), String> {
+        match self.send(&IpcRequest::Shutdown)? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected shutdown response: {other:?}")),
+        }
+    }
+}
+
+fn push_subtypes(raw: &str, out: &mut Vec<String>) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err("empty --subtype value".into());
+    }
+    for part in raw.split(',') {
+        if !valid_subtype_label(part) {
+            return Err(format!("invalid subtype label: {part:?}"));
+        }
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(part)) {
+            if out.len() >= MAX_SUBTYPES_PER_SERVICE {
+                return Err(format!(
+                    "too many subtypes (max {MAX_SUBTYPES_PER_SERVICE})"
+                ));
+            }
+            out.push(part.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Parses CLI arguments for `renku-mdnsd ctl register`, supporting repeatable or
+/// comma-separated `--subtype <label>` flags alongside positional service fields and TXT entries.
+pub fn parse_register_args<I, S>(args: I) -> Result<ServiceRegistration, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut subtypes = Vec::new();
+    let mut positional = Vec::new();
+    let mut iter = args.into_iter().map(Into::into);
+    let mut end_of_flags = false;
+
+    while let Some(arg) = iter.next() {
+        if !end_of_flags && arg == "--" {
+            end_of_flags = true;
+            continue;
+        }
+        if !end_of_flags && arg == "--subtype" {
+            let val = iter.next().ok_or("missing value for --subtype")?;
+            push_subtypes(&val, &mut subtypes)?;
+            continue;
+        }
+        if !end_of_flags
+            && let Some(val) = arg.strip_prefix("--subtype=")
+        {
+            push_subtypes(val, &mut subtypes)?;
+            continue;
+        }
+        if !end_of_flags && arg.starts_with("--") {
+            return Err(format!("unknown register option: {arg}"));
+        }
+        positional.push(arg);
+    }
+
+    let mut pos = positional.into_iter();
+    let instance_label = pos.next().ok_or("missing instance_label")?;
+    let service_type = pos.next().ok_or("missing service_type")?;
+    let hostname = pos.next().ok_or("missing hostname")?;
+    let ip: Ipv4Addr = pos
+        .next()
+        .ok_or("missing ip")?
+        .parse()
+        .map_err(|_| "invalid IPv4 address")?;
+    let port: u16 = pos
+        .next()
+        .ok_or("missing port")?
+        .parse()
+        .map_err(|_| "invalid port")?;
+    let txt: Vec<String> = pos.collect();
+
+    Ok(ServiceRegistration {
+        instance_label,
+        service_type,
+        subtypes,
+        hostname,
+        ip,
+        port,
+        txt,
+        ttl: 120,
+    })
 }
 
 /// Direct fallback browse when `renku-mdnsd` is not running: binds an ephemeral UDP
 /// socket, queries `service_types`, and runs follow-up SRV/TXT/A queries within `budget`.
 pub fn browse_direct(service_types: &[&str], budget: Duration) -> Vec<ResolvedService> {
+    browse_direct_with_target(
+        service_types,
+        budget,
+        SocketAddrV4::new(MDNS_ADDR, MDNS_PORT),
+    )
+}
+
+/// Like [`browse_direct`], but sends queries to `target` (e.g. a loopback or LAN test peer).
+/// Refuses non-LAN, non-loopback, non-multicast targets or port 0.
+pub fn browse_direct_with_target(
+    service_types: &[&str],
+    budget: Duration,
+    target: SocketAddrV4,
+) -> Vec<ResolvedService> {
+    let target_ip = *target.ip();
+    if target.port() == 0
+        || !(is_lan_ipv4(target_ip) || target_ip.is_loopback() || target_ip.is_multicast())
+    {
+        return Vec::new();
+    }
     let clamped = budget.clamp(Duration::from_millis(50), Duration::from_millis(1500));
     let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) else {
         return Vec::new();
     };
-    let target = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
+    let allow_loopback = target_ip.is_loopback();
     for svc in service_types {
         if let Ok(q) = encode_ptr_query(svc) {
             let _ = sock.send_to(&q, target);
@@ -137,7 +248,7 @@ pub fn browse_direct(service_types: &[&str], budget: Duration) -> Vec<ResolvedSe
         }
         let _ = sock.set_read_timeout(Some(rem.min(Duration::from_millis(80))));
         if let Ok((n, SocketAddr::V4(v4))) = sock.recv_from(&mut buf)
-            && is_lan_ipv4(*v4.ip())
+            && (is_lan_ipv4(*v4.ip()) || (allow_loopback && v4.ip().is_loopback()))
             && let Ok(pkt) = parse_packet(&buf[..n])
         {
             cache.ingest_packet(&pkt, *v4.ip(), Instant::now());

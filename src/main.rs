@@ -3,18 +3,18 @@
 
 #![forbid(unsafe_code)]
 
-use renku_mdns::client::MdnsClient;
+use renku_mdns::client::{MdnsClient, parse_register_args};
 use renku_mdns::daemon::{UdpMdnsTransport, spawn_daemon};
 use renku_mdns::ipc::default_socket_path;
 use renku_mdns::log::{default_log_path, log_error, log_info};
-use renku_mdns::wire::ServiceRegistration;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::time::Duration;
 
 fn print_usage() {
     println!("Usage: renku-mdnsd [--socket <path>] [--target <ip:port>]");
-    println!("       renku-mdnsd [--socket <path>] ctl <ping|browse|resolve|register|unregister|list> [args...]");
+    println!("       renku-mdnsd [--socket <path>] ctl <ping|browse|resolve|register|unregister|list|shutdown> [args...]");
+    println!("       ctl register [--subtype <label>[,<label>...]] <instance_label> <service_type> <hostname> <ip> <port> [txt...]");
 }
 
 fn run_ctl(socket_path: PathBuf, mut args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -54,30 +54,8 @@ fn run_ctl(socket_path: PathBuf, mut args: impl Iterator<Item = String>) -> Resu
             Ok(())
         }
         "register" => {
-            let label = args.next().ok_or("missing instance_label")?;
-            let stype = args.next().ok_or("missing service_type")?;
-            let host = args.next().ok_or("missing hostname")?;
-            let ip: Ipv4Addr = args
-                .next()
-                .ok_or("missing ip")?
-                .parse()
-                .map_err(|_| "invalid IPv4 address")?;
-            let port: u16 = args
-                .next()
-                .ok_or("missing port")?
-                .parse()
-                .map_err(|_| "invalid port")?;
-            let txt: Vec<String> = args.collect();
-            client.register(ServiceRegistration {
-                instance_label: label,
-                service_type: stype,
-                subtypes: Vec::new(),
-                hostname: host,
-                ip,
-                port,
-                txt,
-                ttl: 120,
-            })?;
+            let service = parse_register_args(args)?;
+            client.register(service)?;
             println!("ok");
             Ok(())
         }
@@ -94,6 +72,11 @@ fn run_ctl(socket_path: PathBuf, mut args: impl Iterator<Item = String>) -> Resu
                 "{}",
                 serde_json::to_string(&svcs).map_err(|e| e.to_string())?
             );
+            Ok(())
+        }
+        "shutdown" => {
+            client.shutdown()?;
+            println!("ok");
             Ok(())
         }
         other => Err(format!("unknown ctl subcommand: {other}")),
@@ -185,13 +168,6 @@ fn main() {
         "mdnsd",
         &format!("listening on {}", socket_path.display()),
     );
-    loop {
-        std::thread::sleep(Duration::from_secs(60));
-        if handle
-            .stop_flag
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            break;
-        }
-    }
+    handle.wait();
+    log_info("mdnsd", "renku-mdnsd shut down cleanly");
 }

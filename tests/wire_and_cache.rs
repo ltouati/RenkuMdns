@@ -4,11 +4,12 @@
 #![forbid(unsafe_code)]
 
 use renku_mdns::cache::{MAX_SUBTYPES_PER_SERVICE, ServiceCache};
+use renku_mdns::client::parse_register_args;
 use renku_mdns::wire::{
     DnsQuestion, DnsRecord, QTYPE_A, QTYPE_PTR, QTYPE_SRV, QTYPE_TXT, SERVICE_AIRPRINT_IPP,
     SERVICE_IPP, SERVICE_IPPS, ServiceRegistration, decode_dns_name, encode_a_announcement,
     encode_dns_name, encode_ptr_query, encode_query, encode_service_announcement, is_lan_ipv4,
-    is_lan_ipv6, parse_packet, parse_txt_rdata,
+    is_lan_ipv6, parse_packet, parse_txt_rdata, valid_subtype_label,
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -302,5 +303,64 @@ fn cache_filters_non_lan_aaaa_caps_subtypes_and_requires_unexpired_srv() {
             .resolved_services(SERVICE_IPP, now + Duration::from_secs(6))
             .is_empty(),
         "expired SRV must not be returned"
+    );
+}
+
+#[test]
+fn parses_and_validates_register_cli_subtypes() {
+    assert!(valid_subtype_label("_universal"));
+    assert!(valid_subtype_label("_printer"));
+    assert!(!valid_subtype_label(""));
+    assert!(!valid_subtype_label("../evil"));
+    assert!(!valid_subtype_label("a.b"));
+    assert!(!valid_subtype_label("bad space"));
+    assert!(!valid_subtype_label(&"x".repeat(64)));
+
+    // Repeatable and comma-separated --subtype before and after positionals
+    let reg = parse_register_args([
+        "--subtype",
+        "_universal,_fax",
+        "Office Printer",
+        SERVICE_IPPS,
+        "office.local",
+        "192.168.1.20",
+        "631",
+        "--subtype=_printer",
+        "--subtype",
+        "_UNIVERSAL",
+        "rp=ipp/print",
+        "ty=Laser",
+    ])
+    .expect("parse valid subtypes");
+    assert_eq!(reg.instance_label, "Office Printer");
+    assert_eq!(reg.service_type, SERVICE_IPPS);
+    assert_eq!(reg.subtypes, vec!["_universal", "_fax", "_printer"]);
+    assert_eq!(reg.hostname, "office.local");
+    assert_eq!(reg.ip, Ipv4Addr::new(192, 168, 1, 20));
+    assert_eq!(reg.port, 631);
+    assert_eq!(reg.txt, vec!["rp=ipp/print", "ty=Laser"]);
+
+    // Missing value, empty segments, invalid labels, unknown flags, and >MAX subtypes must fail
+    assert!(parse_register_args(["--subtype"]).is_err());
+    assert!(parse_register_args(["--subtype", "", "A", SERVICE_IPP, "h.local", "10.0.0.1", "631"]).is_err());
+    assert!(parse_register_args(["--subtype=_a,,_b", "A", SERVICE_IPP, "h.local", "10.0.0.1", "631"]).is_err());
+    assert!(parse_register_args(["--subtype", "../evil", "A", SERVICE_IPP, "h.local", "10.0.0.1", "631"]).is_err());
+    assert!(parse_register_args(["--unknown", "A", SERVICE_IPP, "h.local", "10.0.0.1", "631"]).is_err());
+
+    let too_many: String = (0..=MAX_SUBTYPES_PER_SERVICE)
+        .map(|i| format!("_sub{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(
+        parse_register_args([
+            "--subtype",
+            &too_many,
+            "A",
+            SERVICE_IPP,
+            "h.local",
+            "10.0.0.1",
+            "631"
+        ])
+        .is_err()
     );
 }

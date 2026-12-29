@@ -34,6 +34,7 @@ pub enum IpcRequest {
     ListServices {
         service_type: Option<String>,
     },
+    Shutdown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

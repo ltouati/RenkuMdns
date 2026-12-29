@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub use crate::wire::MAX_SUBTYPES_PER_SERVICE;
 use crate::wire::{
     DnsPacket, DnsQuestion, DnsRecord, QTYPE_A, QTYPE_SRV, QTYPE_TXT, SERVICE_DNSSD_ENUM,
     is_lan_ipv4, is_lan_ipv6, sanitize_display_name,
@@ -14,7 +15,6 @@ use std::time::{Duration, Instant};
 
 pub const MAX_CACHED_SERVICES: usize = 256;
 pub const MAX_CACHED_HOSTS: usize = 256;
-pub const MAX_SUBTYPES_PER_SERVICE: usize = 16;
 const MAX_CACHE_TTL_SECS: u32 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
