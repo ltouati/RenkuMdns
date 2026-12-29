@@ -230,7 +230,6 @@ pub fn spawn_daemon<T: MdnsTransport>(
     let listener = UnixListener::bind(&socket_path)
         .map_err(|e| format!("failed to bind Unix socket {:?}: {e}", socket_path))?;
     let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-    let _ = listener.set_nonblocking(true);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_listener = Arc::clone(&stop_flag);
@@ -245,6 +244,10 @@ pub fn spawn_daemon<T: MdnsTransport>(
             while !stop_listener.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if stop_listener.load(Ordering::SeqCst) {
+                            drop(stream);
+                            break;
+                        }
                         let mut acquired = false;
                         let mut cur = active_clients.load(Ordering::SeqCst);
                         while cur < MAX_CONCURRENT_CLIENTS {
@@ -276,9 +279,7 @@ pub fn spawn_daemon<T: MdnsTransport>(
                                 handle_client(stream, tx);
                             });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -448,8 +449,14 @@ fn run_core_loop<T: MdnsTransport>(
             }
         }
 
-        // 2. Receive incoming mDNS packet (short poll so IPC stays snappy)
-        if let Some((n, src_ip)) = transport.recv_packet(&mut buf, Duration::from_millis(10))
+        // 2. Receive incoming mDNS packet (10 ms during active browse/resolve,
+        //    100 ms when idle to cut idle wakeups 10x while keeping IPC responsive).
+        let recv_timeout = if pending.is_empty() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(10)
+        };
+        if let Some((n, src_ip)) = transport.recv_packet(&mut buf, recv_timeout)
             && is_lan_ipv4(src_ip)
             && let Ok(pkt) = parse_packet(&buf[..n])
         {
